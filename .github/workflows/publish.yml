@@ -1,0 +1,146 @@
+name: Publish to LSPosed
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Source release tag, for example v1.0.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-lsposed
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MODULE_REPO: Xposed-Modules-Repo/io.github.lo0kie.oicon
+      SOURCE_URL: https://github.com/lo0kie/OIconDark-lsposed
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Validate source tag
+        id: version
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          version_name="$(sed -n 's/^[[:space:]]*versionName = "\([^"]*\)"/\1/p' app/build.gradle.kts | head -n 1)"
+          version_code="$(sed -n 's/^[[:space:]]*versionCode = \([0-9][0-9]*\)/\1/p' app/build.gradle.kts | head -n 1)"
+
+          test -n "${version_name}" || {
+            echo "::error::Could not read versionName from app/build.gradle.kts"
+            exit 1
+          }
+          test -n "${version_code}" || {
+            echo "::error::Could not read versionCode from app/build.gradle.kts"
+            exit 1
+          }
+          test "${TAG}" = "v${version_name}" || {
+            echo "::error::Tag ${TAG} does not match v${version_name}"
+            exit 1
+          }
+
+          {
+            echo "version_name=${version_name}"
+            echo "module_tag=${version_code}-${version_name// /_}"
+            echo "asset_name=OIconDark-${TAG}.apk"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Check module repository
+        env:
+          GH_TOKEN: ${{ secrets.MODULES_REPO_TOKEN }}
+        run: |
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "::error::Missing MODULES_REPO_TOKEN"
+            exit 1
+          fi
+          if ! gh api "repos/${MODULE_REPO}" >/dev/null 2>&1; then
+            echo "::error::Cannot access ${MODULE_REPO}; complete the LSPosed submission, accept the repository invitation, and make sure MODULES_REPO_TOKEN has access"
+            exit 1
+          fi
+          description="$(gh api "repos/${MODULE_REPO}" --jq '.description // ""')"
+          homepage="$(gh api "repos/${MODULE_REPO}" --jq '.homepage // ""')"
+          if [ -z "${description}" ] || [ -z "${homepage}" ]; then
+            echo "::error::Set Description to OIconDark and Homepage to ${SOURCE_URL} in ${MODULE_REPO} settings before publishing"
+            exit 1
+          fi
+
+      - name: Download archived APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          ASSET_NAME: ${{ steps.version.outputs.asset_name }}
+        run: |
+          mkdir -p dist
+          gh release download "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "${ASSET_NAME}" \
+            --dir dist
+          test -s "dist/${ASSET_NAME}"
+          gh release view "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --json body \
+            --jq '.body // ""' > dist/release-notes.md
+          if [ ! -s dist/release-notes.md ]; then
+            printf 'OIconDark %s\n' "${TAG}" > dist/release-notes.md
+          fi
+
+      - name: Create module tag
+        env:
+          GH_TOKEN: ${{ secrets.MODULES_REPO_TOKEN }}
+          MODULE_TAG: ${{ steps.version.outputs.module_tag }}
+        run: |
+          if gh api "repos/${MODULE_REPO}/git/ref/tags/${MODULE_TAG}" >/dev/null 2>&1; then
+            exit 0
+          fi
+
+          branch="$(gh api "repos/${MODULE_REPO}" --jq .default_branch)"
+          head="$(gh api "repos/${MODULE_REPO}/git/ref/heads/${branch}" --jq .object.sha)"
+          tree="$(gh api "repos/${MODULE_REPO}/git/commits/${head}" --jq .tree.sha)"
+          payload="$(jq -n \
+            --arg message "${MODULE_TAG}" \
+            --arg tree "${tree}" \
+            --arg parent "${head}" \
+            '{message: $message, tree: $tree, parents: [$parent]}')"
+          commit="$(printf '%s' "${payload}" | gh api \
+            --method POST \
+            "repos/${MODULE_REPO}/git/commits" \
+            --input - \
+            --jq .sha)"
+          gh api \
+            --method POST \
+            "repos/${MODULE_REPO}/git/refs" \
+            -f "ref=refs/tags/${MODULE_TAG}" \
+            -f "sha=${commit}" >/dev/null
+
+      - name: Publish module release
+        env:
+          GH_TOKEN: ${{ secrets.MODULES_REPO_TOKEN }}
+          MODULE_TAG: ${{ steps.version.outputs.module_tag }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          ASSET_NAME: ${{ steps.version.outputs.asset_name }}
+        run: |
+          asset="dist/${ASSET_NAME}"
+          if gh release view "${MODULE_TAG}" --repo "${MODULE_REPO}" >/dev/null 2>&1; then
+            gh release upload "${MODULE_TAG}" "${asset}" \
+              --repo "${MODULE_REPO}" \
+              --clobber
+            gh release edit "${MODULE_TAG}" \
+              --repo "${MODULE_REPO}" \
+              --title "${VERSION_NAME}" \
+              --notes-file dist/release-notes.md
+          else
+            gh release create "${MODULE_TAG}" "${asset}" \
+              --repo "${MODULE_REPO}" \
+              --verify-tag \
+              --title "${VERSION_NAME}" \
+              --notes-file dist/release-notes.md
+          fi

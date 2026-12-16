@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platforms;android-37.0 build-tools;36.0.0
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Check tag matches version
+        run: |
+          version="$(sed -n 's/^[[:space:]]*versionName = "\([^"]*\)"/\1/p' app/build.gradle.kts | head -n 1)"
+          test "${GITHUB_REF_NAME}" = "v${version}" || {
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match v${version}"
+            exit 1
+          }
+      - name: Prepare signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.OICONDARK_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.OICONDARK_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.OICONDARK_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.OICONDARK_KEY_PASSWORD }}
+        run: |
+          if [ -z "${KEYSTORE_BASE64}" ] || [ -z "${STORE_PASSWORD}" ] ||
+             [ -z "${KEY_ALIAS}" ] || [ -z "${KEY_PASSWORD}" ]; then
+            echo "::error::Missing OICONDARK release signing secrets"
+            exit 1
+          fi
+          printf '%s' "${KEYSTORE_BASE64}" | base64 --decode > "${RUNNER_TEMP}/oicondark-release.jks"
+      - name: Build release
+        env:
+          OICONDARK_RELEASE_STORE_FILE: ${{ runner.temp }}/oicondark-release.jks
+          OICONDARK_RELEASE_STORE_PASSWORD: ${{ secrets.OICONDARK_STORE_PASSWORD }}
+          OICONDARK_RELEASE_KEY_ALIAS: ${{ secrets.OICONDARK_KEY_ALIAS }}
+          OICONDARK_RELEASE_KEY_PASSWORD: ${{ secrets.OICONDARK_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew gate :app:assembleRelease --stacktrace
+      - name: Verify release signature
+        run: |
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          apksigner="$(find "${sdk}/build-tools" -name apksigner -type f | sort | tail -n 1)"
+          test -n "${apksigner}" || {
+            echo "::error::apksigner not found"
+            exit 1
+          }
+          test -f app/build/outputs/apk/release/app-release.apk || {
+            echo "::error::Signed release APK was not produced"
+            exit 1
+          }
+          "${apksigner}" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk
+      - name: Collect APK
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/OIconDark-${GITHUB_REF_NAME}.apk"
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: OIconDark ${{ github.ref_name }}
+          files: dist/OIconDark-${{ github.ref_name }}.apk
+          generate_release_notes: true
+          fail_on_unmatched_files: true
