@@ -24,6 +24,7 @@ internal class IconProcessingContext {
 
 internal class PixelWorkspace(val capacity: Int) {
     val pixels = IntArray(capacity)
+    val sourcePixels = IntArray(capacity)
     val labels = IntArray(capacity)
     val queue = IntArray(capacity)
 }
@@ -46,6 +47,20 @@ internal object IconForegroundProcessor {
     private const val PANEL_FRAME_SAMPLE_MARGIN = 0.20f
     private const val PANEL_FRAME_MIN_COVERAGE = 0.70f
     private const val PANEL_CENTER_TOLERANCE = 0.15f
+    private const val PANEL_GRADIENT_DISTANCE = 120
+    private const val PANEL_MASK_MIN_AREA_FRACTION = 0.20f
+    private const val PANEL_MASK_MIN_BOX_FRACTION = 0.45f
+    private const val PANEL_MASK_MIN_FILL = 0.90f
+    private const val PANEL_MASK_MAX_ASPECT = 1.35f
+    private const val SLAB_GROUP_COLOR_TOLERANCE = 48
+    private const val SLAB_GROUP_MARGIN_FRACTION = 0.08f
+    private const val SLAB_MIN_AREA_FRACTION = 0.03f
+    private const val SLAB_MIN_SPAN_FRACTION = 0.70f
+    private const val SLAB_MIN_FILL = 0.30f
+    private const val SLAB_MIN_TOTAL_FRACTION = 0.15f
+    private const val SLAB_CONTAINMENT_MARGIN = 2
+    private const val FALLBACK_MIN_COMPONENT_SIZE = 4
+    private const val MAX_FALLBACK_COMPONENTS = 512
     private const val MIN_REMAINING_FRACTION = 0.015f
     private const val BACKGROUND_MIN_REMAINING_FRACTION = 0.005f
     private const val MIN_RESULT_VISIBLE_FRACTION = 0.01f
@@ -70,6 +85,9 @@ internal object IconForegroundProcessor {
     private const val UNBLEND_SAMPLE_RADIUS = 3
     private const val UNBLEND_MIN_DISTANCE_SQUARED = 2500
     private const val UNBLEND_FULL_COVERAGE = 0.92f
+    private const val MATTE_MIN_COVERAGE = 0.05f
+    private const val MATTE_FULL_COVERAGE = 0.95f
+    private const val MATTE_MAX_RESIDUAL = 60f
     private val monochromeNeutralLift =
         IntArray(256) { pixelLuminance ->
             (
@@ -148,32 +166,70 @@ internal object IconForegroundProcessor {
         source: Drawable,
         context: IconProcessingContext,
     ): Drawable? {
-        if (source is ProcessedIconDrawable || source is AdaptiveIconDrawable) return null
+        if (source is ProcessedIconDrawable) return null
+        if (source is AdaptiveIconDrawable) return null
 
         val prepared = prepareDrawable(source) ?: return null
         try {
-            val analysisBitmap = render(prepared, ANALYSIS_SIZE) ?: return null
-            val decision =
+            val output = render(prepared, OUTPUT_SIZE) ?: return null
+            var outputOwned = true
+            try {
+                val analysisBitmap = downsample(output, ANALYSIS_SIZE) ?: return null
+                val decision: Decision?
+                val fallbackCandidate: Boolean
                 try {
-                    analyze(analysisBitmap)
+                    val analysis = analyze(analysisBitmap)
+                    decision = analysis
+                    fallbackCandidate =
+                        hasPanelMaskFallbackCandidate(
+                            analysisBitmap,
+                            rejectDarkBackground = true,
+                        )
                 } finally {
                     analysisBitmap.recycle()
-                } ?: return null
-
-            val output = render(prepared, OUTPUT_SIZE) ?: return null
-            val workspace = context.acquire(OUTPUT_SIZE * OUTPUT_SIZE)
-            val processed =
-                try {
-                    applyPlan(output, decision, workspace)
-                } catch (error: Throwable) {
-                    output.recycle()
-                    throw error
                 }
-            if (processed == null) {
-                output.recycle()
-                return null
+                if (decision == null && !fallbackCandidate) return null
+
+                val workspace = context.acquire(OUTPUT_SIZE * OUTPUT_SIZE)
+                var fallbackAttempted = false
+                if (
+                    fallbackCandidate &&
+                        (decision == null || !decision.removePanel)
+                ) {
+                    fallbackAttempted = true
+                    val fallback =
+                        applyPanelMaskFallback(
+                            bitmap = output,
+                            workspace = workspace,
+                            requirePanelSeed = true,
+                        )
+                    if (fallback != null) {
+                        outputOwned = false
+                        return ProcessedIconDrawable.create(fallback)
+                    }
+                }
+                if (decision == null) return null
+                val processed = applyPlan(output, decision, workspace)
+                if (processed == null) {
+                    if (fallbackCandidate && !fallbackAttempted) {
+                        val fallback =
+                            applyPanelMaskFallback(
+                                bitmap = output,
+                                workspace = workspace,
+                                requirePanelSeed = true,
+                            )
+                        if (fallback != null) {
+                            outputOwned = false
+                            return ProcessedIconDrawable.create(fallback)
+                        }
+                    }
+                    return null
+                }
+                outputOwned = false
+                return ProcessedIconDrawable.create(processed)
+            } finally {
+                if (outputOwned) output.recycle()
             }
-            return ProcessedIconDrawable.create(processed)
         } finally {
             prepared.ownedBitmap?.recycle()
         }
@@ -186,22 +242,47 @@ internal object IconForegroundProcessor {
     ): Drawable {
         val prepared = prepareDrawable(source) ?: return darkBackground
         try {
-            val analysisBitmap = render(prepared, ANALYSIS_SIZE) ?: return darkBackground
-            val analysisPanel =
+            val output = render(prepared, OUTPUT_SIZE) ?: return darkBackground
+            var outputOwned = true
+            try {
+                val analysisBitmap =
+                    downsample(output, ANALYSIS_SIZE) ?: return darkBackground
+                val analysisPanel: Panel?
+                val fallbackCandidate: Boolean
                 try {
-                    findBackgroundPanel(analysisBitmap, analysisWorkspace())
+                    val panel = findBackgroundPanel(analysisBitmap, analysisWorkspace())
+                    analysisPanel = panel
+                    fallbackCandidate =
+                        panel == null &&
+                            hasPanelMaskFallbackCandidate(
+                                analysisBitmap,
+                                rejectDarkBackground = false,
+                            )
                 } finally {
                     analysisBitmap.recycle()
                 }
-            if (analysisPanel == null) return darkBackground
+                if (analysisPanel == null && !fallbackCandidate) return darkBackground
 
-            val output = render(prepared, OUTPUT_SIZE) ?: return darkBackground
-            var detailsOwnedByDrawable = false
-            try {
                 val width = output.width
                 val height = output.height
                 val area = width * height
                 val workspace = context.acquire(area)
+                if (analysisPanel == null) {
+                    val fallback =
+                        applyPanelMaskFallback(
+                            bitmap = output,
+                            workspace = workspace,
+                            requirePanelSeed = false,
+                            minimumVisibleFraction = BACKGROUND_MIN_REMAINING_FRACTION,
+                        ) ?: return darkBackground
+                    val details =
+                        BitmapDrawable(null, fallback).apply {
+                            isFilterBitmap = true
+                        }
+                    outputOwned = false
+                    return LayeredIconBackgroundDrawable(darkBackground, details)
+                }
+
                 val pixels = workspace.pixels
                 val labels = workspace.labels
                 output.getPixels(pixels, 0, width, 0, 0, width, height)
@@ -249,10 +330,10 @@ internal object IconForegroundProcessor {
                         isFilterBitmap = true
                     }
                 val layeredBackground = LayeredIconBackgroundDrawable(darkBackground, details)
-                detailsOwnedByDrawable = true
+                outputOwned = false
                 return layeredBackground
             } finally {
-                if (!detailsOwnedByDrawable) output.recycle()
+                if (outputOwned) output.recycle()
             }
         } finally {
             prepared.ownedBitmap?.recycle()
@@ -276,6 +357,521 @@ internal object IconForegroundProcessor {
             requirePanelSeed = false,
             minimumRemainingFraction = BACKGROUND_MIN_REMAINING_FRACTION,
         ).panel
+    }
+
+    private fun hasPanelMaskFallbackCandidate(
+        bitmap: Bitmap,
+        rejectDarkBackground: Boolean,
+    ): Boolean {
+        val width = bitmap.width
+        val height = bitmap.height
+        val pixels = analysisWorkspace().pixels
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        if (rejectDarkBackground && hasDarkBackground(pixels, width, height)) return false
+        return findPanelMask(pixels, width, height) != null
+    }
+
+    private fun applyPanelMaskFallback(
+        bitmap: Bitmap,
+        workspace: PixelWorkspace,
+        requirePanelSeed: Boolean,
+        minimumVisibleFraction: Float = MIN_RESULT_VISIBLE_FRACTION,
+    ): Bitmap? {
+        val width = bitmap.width
+        val height = bitmap.height
+        val area = width * height
+        val pixels = workspace.pixels
+        val labels = workspace.labels
+        val queue = workspace.queue
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        val panel = findPanelMask(pixels, width, height) ?: return null
+
+        labels.fill(0, 0, area)
+        val components = ArrayList<FallbackComponent>()
+        var nextId = 0
+        for (start in 0 until area) {
+            if (labels[start] != 0) continue
+            val seedPixel = pixels[start]
+            if ((seedPixel ushr 24) < PANEL_ALPHA) continue
+            nextId++
+            labels[start] = nextId
+            var head = 0
+            var tail = 0
+            queue[tail++] = start
+            var size = 0
+            var left = width
+            var right = 0
+            var top = height
+            var bottom = 0
+            var touchesBoundary = false
+
+            while (head < tail) {
+                val index = queue[head++]
+                val pixel = pixels[index]
+                size++
+                val column = index % width
+                val row = index / width
+                if (column < left) left = column
+                if (column > right) right = column
+                if (row < top) top = row
+                if (row > bottom) bottom = row
+                if (!touchesBoundary && isPanelBoundaryPixel(pixels, width, height, index)) {
+                    touchesBoundary = true
+                }
+
+                if (column > 0) {
+                    val neighbor = index - 1
+                    if (
+                        labels[neighbor] == 0 &&
+                            matchesFallbackNeighbor(pixel, pixels[neighbor], seedPixel)
+                    ) {
+                        labels[neighbor] = nextId
+                        queue[tail++] = neighbor
+                    }
+                }
+                if (column + 1 < width) {
+                    val neighbor = index + 1
+                    if (
+                        labels[neighbor] == 0 &&
+                            matchesFallbackNeighbor(pixel, pixels[neighbor], seedPixel)
+                    ) {
+                        labels[neighbor] = nextId
+                        queue[tail++] = neighbor
+                    }
+                }
+                if (row > 0) {
+                    val neighbor = index - width
+                    if (
+                        labels[neighbor] == 0 &&
+                            matchesFallbackNeighbor(pixel, pixels[neighbor], seedPixel)
+                    ) {
+                        labels[neighbor] = nextId
+                        queue[tail++] = neighbor
+                    }
+                }
+                if (row + 1 < height) {
+                    val neighbor = index + width
+                    if (
+                        labels[neighbor] == 0 &&
+                            matchesFallbackNeighbor(pixel, pixels[neighbor], seedPixel)
+                    ) {
+                        labels[neighbor] = nextId
+                        queue[tail++] = neighbor
+                    }
+                }
+            }
+
+            if (size >= FALLBACK_MIN_COMPONENT_SIZE) {
+                components.add(
+                    FallbackComponent(
+                        id = nextId,
+                        size = size,
+                        seedPixel = seedPixel,
+                        left = left,
+                        top = top,
+                        right = right,
+                        bottom = bottom,
+                        touchesBoundary = touchesBoundary,
+                    ),
+                )
+            }
+        }
+
+        components.sortByDescending { it.size }
+        val candidateCount = min(components.size, MAX_FALLBACK_COMPONENTS)
+        if (candidateCount == 0) return null
+        val candidates = components.subList(0, candidateCount)
+        val groupMargin =
+            max(2, (min(panel.width, panel.height) * SLAB_GROUP_MARGIN_FRACTION).roundToInt())
+        val assigned = BooleanArray(candidates.size)
+        val slabs = ArrayList<FallbackSlab>()
+        for (anchorIndex in candidates.indices) {
+            if (assigned[anchorIndex]) continue
+            val anchor = candidates[anchorIndex]
+            assigned[anchorIndex] = true
+            val group = mutableListOf(anchor)
+            var left = anchor.left
+            var right = anchor.right
+            var top = anchor.top
+            var bottom = anchor.bottom
+            var expanded = true
+            while (expanded) {
+                expanded = false
+                for (index in candidates.indices) {
+                    if (assigned[index]) continue
+                    val component = candidates[index]
+                    if (
+                        maxChannelDistance(anchor.seedPixel, component.seedPixel) >
+                            SLAB_GROUP_COLOR_TOLERANCE
+                    ) {
+                        continue
+                    }
+                    if (
+                        component.right + groupMargin < left ||
+                            component.left > right + groupMargin ||
+                            component.bottom + groupMargin < top ||
+                            component.top > bottom + groupMargin
+                    ) {
+                        continue
+                    }
+                    assigned[index] = true
+                    group.add(component)
+                    if (component.left < left) left = component.left
+                    if (component.right > right) right = component.right
+                    if (component.top < top) top = component.top
+                    if (component.bottom > bottom) bottom = component.bottom
+                    expanded = true
+                }
+            }
+
+            var totalSize = 0
+            var touchesBoundary = false
+            for (component in group) {
+                totalSize += component.size
+                if (component.touchesBoundary) touchesBoundary = true
+            }
+            val boxWidth = right - left + 1
+            val boxHeight = bottom - top + 1
+            val spansPanel =
+                boxWidth >= panel.width * SLAB_MIN_SPAN_FRACTION ||
+                    boxHeight >= panel.height * SLAB_MIN_SPAN_FRACTION
+            val fill = totalSize.toFloat() / (boxWidth * boxHeight)
+            if (
+                !touchesBoundary ||
+                    totalSize < panel.visibleCount * SLAB_MIN_AREA_FRACTION ||
+                    !spansPanel ||
+                    fill < SLAB_MIN_FILL ||
+                    (requirePanelSeed && !isPanelSeed(anchor.seedPixel))
+            ) {
+                continue
+            }
+            slabs.add(
+                FallbackSlab(
+                    components = group,
+                    size = totalSize,
+                    left = left,
+                    top = top,
+                    right = right,
+                    bottom = bottom,
+                ),
+            )
+        }
+
+        val primary = slabs.maxByOrNull { it.size } ?: return null
+        val selectedIds = BooleanArray(nextId + 1)
+        var selectedSize = 0
+        for (component in primary.components) {
+            val containedInForeground =
+                slabs.any { slab ->
+                    slab !== primary &&
+                        component.left >= slab.left - SLAB_CONTAINMENT_MARGIN &&
+                        component.right <= slab.right + SLAB_CONTAINMENT_MARGIN &&
+                        component.top >= slab.top - SLAB_CONTAINMENT_MARGIN &&
+                        component.bottom <= slab.bottom + SLAB_CONTAINMENT_MARGIN
+                }
+            if (containedInForeground) continue
+            if (!selectedIds[component.id]) {
+                selectedIds[component.id] = true
+                selectedSize += component.size
+            }
+        }
+        if (selectedSize < panel.visibleCount * SLAB_MIN_TOTAL_FRACTION) return null
+        matteFallbackBoundary(
+            pixels = pixels,
+            sourcePixels = workspace.sourcePixels,
+            componentLabels = labels,
+            queue = queue,
+            selectedIds = selectedIds,
+            width = width,
+            height = height,
+            area = area,
+        )
+        for (index in 0 until area) {
+            if (labels[index] == 0) pixels[index] = 0
+        }
+
+        var visible = 0
+        var chromatic = 0
+        for (index in 0 until area) {
+            val pixel = pixels[index]
+            if ((pixel ushr 24) < TRANSPARENT_ALPHA) continue
+            visible++
+            val red = (pixel ushr 16) and 0xFF
+            val green = (pixel ushr 8) and 0xFF
+            val blue = pixel and 0xFF
+            if (chroma(red, green, blue) >= CHROMATIC_MIN_CHROMA) chromatic++
+        }
+        val minimumVisible = max(1, (area * minimumVisibleFraction).roundToInt())
+        if (visible < minimumVisible) return null
+        val monochrome = chromatic <= visible * MONOCHROME_CHROMA_FRACTION
+        for (index in 0 until area) {
+            val pixel = pixels[index]
+            if ((pixel ushr 24) < TRANSPARENT_ALPHA) continue
+            val lifted = liftPixel(pixel, monochrome)
+            if (lifted != pixel) pixels[index] = lifted
+        }
+        bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+        return bitmap
+    }
+
+    private fun matteFallbackBoundary(
+        pixels: IntArray,
+        sourcePixels: IntArray,
+        componentLabels: IntArray,
+        queue: IntArray,
+        selectedIds: BooleanArray,
+        width: Int,
+        height: Int,
+        area: Int,
+    ) {
+        for (index in 0 until area) {
+            componentLabels[index] = if (selectedIds[componentLabels[index]]) 0 else -1
+        }
+
+        var head = 0
+        var tail = 0
+        for (index in 0 until area) {
+            if (componentLabels[index] == 0) queue[tail++] = index
+        }
+        while (head < tail) {
+            val index = queue[head++]
+            val distance = componentLabels[index]
+            if (distance >= UNBLEND_RADIUS) continue
+            val column = index % width
+            val row = index / width
+            if (column > 0) {
+                val neighbor = index - 1
+                if (
+                    componentLabels[neighbor] == -1 &&
+                        (pixels[neighbor] ushr 24) >= PANEL_ALPHA
+                ) {
+                    componentLabels[neighbor] = distance + 1
+                    queue[tail++] = neighbor
+                }
+            }
+            if (column + 1 < width) {
+                val neighbor = index + 1
+                if (
+                    componentLabels[neighbor] == -1 &&
+                        (pixels[neighbor] ushr 24) >= PANEL_ALPHA
+                ) {
+                    componentLabels[neighbor] = distance + 1
+                    queue[tail++] = neighbor
+                }
+            }
+            if (row > 0) {
+                val neighbor = index - width
+                if (
+                    componentLabels[neighbor] == -1 &&
+                        (pixels[neighbor] ushr 24) >= PANEL_ALPHA
+                ) {
+                    componentLabels[neighbor] = distance + 1
+                    queue[tail++] = neighbor
+                }
+            }
+            if (row + 1 < height) {
+                val neighbor = index + width
+                if (
+                    componentLabels[neighbor] == -1 &&
+                        (pixels[neighbor] ushr 24) >= PANEL_ALPHA
+                ) {
+                    componentLabels[neighbor] = distance + 1
+                    queue[tail++] = neighbor
+                }
+            }
+        }
+
+        pixels.copyInto(sourcePixels, 0, 0, area)
+        for (index in 0 until area) {
+            val distance = componentLabels[index]
+            if (distance !in 1..UNBLEND_RADIUS) continue
+            val original = sourcePixels[index]
+            val originalAlpha = original ushr 24
+            if (originalAlpha < TRANSPARENT_ALPHA) continue
+            val column = index % width
+            val row = index / width
+            val startRow = max(0, row - UNBLEND_SAMPLE_RADIUS)
+            val endRow = min(height - 1, row + UNBLEND_SAMPLE_RADIUS)
+            val startColumn = max(0, column - UNBLEND_SAMPLE_RADIUS)
+            val endColumn = min(width - 1, column + UNBLEND_SAMPLE_RADIUS)
+
+            var backgroundRed = 0
+            var backgroundGreen = 0
+            var backgroundBlue = 0
+            var backgroundCount = 0
+            for (sampleRow in startRow..endRow) {
+                val rowOffset = sampleRow * width
+                for (sampleColumn in startColumn..endColumn) {
+                    val sampleIndex = rowOffset + sampleColumn
+                    if (componentLabels[sampleIndex] != 0) continue
+                    val sample = sourcePixels[sampleIndex]
+                    if ((sample ushr 24) < PANEL_ALPHA) continue
+                    backgroundRed += (sample ushr 16) and 0xFF
+                    backgroundGreen += (sample ushr 8) and 0xFF
+                    backgroundBlue += sample and 0xFF
+                    backgroundCount++
+                }
+            }
+            if (backgroundCount == 0) continue
+            val backgroundRedAverage = backgroundRed / backgroundCount
+            val backgroundGreenAverage = backgroundGreen / backgroundCount
+            val backgroundBlueAverage = backgroundBlue / backgroundCount
+
+            var bestDistance = 0
+            var bestRed = 0
+            var bestGreen = 0
+            var bestBlue = 0
+            for (sampleRow in startRow..endRow) {
+                val rowOffset = sampleRow * width
+                for (sampleColumn in startColumn..endColumn) {
+                    val sampleIndex = rowOffset + sampleColumn
+                    if (componentLabels[sampleIndex] == 0) continue
+                    val sample = sourcePixels[sampleIndex]
+                    if ((sample ushr 24) < TRANSPARENT_ALPHA) continue
+                    val sampleRed = (sample ushr 16) and 0xFF
+                    val sampleGreen = (sample ushr 8) and 0xFF
+                    val sampleBlue = sample and 0xFF
+                    val deltaRed = sampleRed - backgroundRedAverage
+                    val deltaGreen = sampleGreen - backgroundGreenAverage
+                    val deltaBlue = sampleBlue - backgroundBlueAverage
+                    val distanceSquared =
+                        deltaRed * deltaRed + deltaGreen * deltaGreen + deltaBlue * deltaBlue
+                    if (distanceSquared > bestDistance) {
+                        bestDistance = distanceSquared
+                        bestRed = sampleRed
+                        bestGreen = sampleGreen
+                        bestBlue = sampleBlue
+                    }
+                }
+            }
+            if (bestDistance < UNBLEND_MIN_DISTANCE_SQUARED) continue
+
+            val pixelRed = (original ushr 16) and 0xFF
+            val pixelGreen = (original ushr 8) and 0xFF
+            val pixelBlue = original and 0xFF
+            val candidateRed = pixelRed - backgroundRedAverage
+            val candidateGreen = pixelGreen - backgroundGreenAverage
+            val candidateBlue = pixelBlue - backgroundBlueAverage
+            val deltaRed = bestRed - backgroundRedAverage
+            val deltaGreen = bestGreen - backgroundGreenAverage
+            val deltaBlue = bestBlue - backgroundBlueAverage
+            val denominator = deltaRed * deltaRed + deltaGreen * deltaGreen + deltaBlue * deltaBlue
+            if (denominator == 0) continue
+            val coverage =
+                (
+                    candidateRed * deltaRed +
+                        candidateGreen * deltaGreen +
+                        candidateBlue * deltaBlue
+                    ).toFloat() / denominator
+            val clampedCoverage = coverage.coerceIn(0f, 1f)
+            val residual =
+                max(
+                    abs(pixelRed - (backgroundRedAverage + clampedCoverage * deltaRed)),
+                    max(
+                        abs(pixelGreen - (backgroundGreenAverage + clampedCoverage * deltaGreen)),
+                        abs(pixelBlue - (backgroundBlueAverage + clampedCoverage * deltaBlue)),
+                    ),
+                )
+            if (residual > MATTE_MAX_RESIDUAL) continue
+            if (clampedCoverage < MATTE_MIN_COVERAGE) {
+                pixels[index] = 0
+            } else if (clampedCoverage < MATTE_FULL_COVERAGE) {
+                val newAlpha = (originalAlpha * clampedCoverage).roundToInt().coerceIn(0, 255)
+                pixels[index] =
+                    if (newAlpha < TRANSPARENT_ALPHA) {
+                        0
+                    } else {
+                        (newAlpha shl 24) or (bestRed shl 16) or (bestGreen shl 8) or bestBlue
+                    }
+            }
+        }
+    }
+
+    private fun findPanelMask(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+    ): PanelMask? {
+        var visible = 0
+        var left = width
+        var right = 0
+        var top = height
+        var bottom = 0
+        for (row in 0 until height) {
+            val rowOffset = row * width
+            for (column in 0 until width) {
+                val pixel = pixels[rowOffset + column]
+                if ((pixel ushr 24) < PANEL_ALPHA) continue
+                visible++
+                if (column < left) left = column
+                if (column > right) right = column
+                if (row < top) top = row
+                if (row > bottom) bottom = row
+            }
+        }
+        if (visible == 0) return null
+        val boxWidth = right - left + 1
+        val boxHeight = bottom - top + 1
+        val area = width * height
+        if (
+            visible < area * PANEL_MASK_MIN_AREA_FRACTION ||
+                boxWidth < width * PANEL_MASK_MIN_BOX_FRACTION ||
+                boxHeight < height * PANEL_MASK_MIN_BOX_FRACTION
+        ) {
+            return null
+        }
+        val fill = visible.toFloat() / (boxWidth * boxHeight)
+        if (fill < PANEL_MASK_MIN_FILL) return null
+        val aspect = max(boxWidth.toFloat() / boxHeight, boxHeight.toFloat() / boxWidth)
+        if (aspect > PANEL_MASK_MAX_ASPECT) return null
+        val centeredX =
+            abs((left + right) * 0.5f - (width - 1) * 0.5f) <=
+                width * PANEL_CENTER_TOLERANCE
+        val centeredY =
+            abs((top + bottom) * 0.5f - (height - 1) * 0.5f) <=
+                height * PANEL_CENTER_TOLERANCE
+        if (!centeredX || !centeredY) return null
+        return PanelMask(
+            left = left,
+            top = top,
+            right = right,
+            bottom = bottom,
+            visibleCount = visible,
+        )
+    }
+
+    private fun isPanelBoundaryPixel(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        index: Int,
+    ): Boolean {
+        val column = index % width
+        val row = index / width
+        if (column == 0 || column == width - 1 || row == 0 || row == height - 1) return true
+        return (pixels[index - 1] ushr 24) < PANEL_ALPHA ||
+            (pixels[index + 1] ushr 24) < PANEL_ALPHA ||
+            (pixels[index - width] ushr 24) < PANEL_ALPHA ||
+            (pixels[index + width] ushr 24) < PANEL_ALPHA
+    }
+
+    private fun matchesFallbackNeighbor(
+        pixel: Int,
+        neighbor: Int,
+        seed: Int,
+    ): Boolean {
+        if ((neighbor ushr 24) < PANEL_ALPHA) return false
+        if (maxChannelDistance(pixel, neighbor) > PANEL_TOLERANCE) return false
+        return maxChannelDistance(seed, neighbor) <= PANEL_GRADIENT_DISTANCE
+    }
+
+    private fun maxChannelDistance(first: Int, second: Int): Int {
+        val redDelta =
+            abs(((first ushr 16) and 0xFF) - ((second ushr 16) and 0xFF))
+        val greenDelta =
+            abs(((first ushr 8) and 0xFF) - ((second ushr 8) and 0xFF))
+        val blueDelta = abs((first and 0xFF) - (second and 0xFF))
+        return max(redDelta, max(greenDelta, blueDelta))
     }
 
     private fun analyze(bitmap: Bitmap): Decision? {
@@ -873,6 +1469,13 @@ internal object IconForegroundProcessor {
         }
     }
 
+    private fun downsample(source: Bitmap, size: Int): Bitmap? =
+        runCatching { Bitmap.createScaledBitmap(source, size, size, true) }
+            .onFailure {
+                ModuleLog.warnOnce("icon:downsample", "缩放分析图失败，跳过处理", it)
+            }
+            .getOrNull()
+
     private fun prepareDrawable(source: Drawable): PreparedDrawable? {
         if (source is BitmapDrawable && source.bitmap.config == Bitmap.Config.HARDWARE) {
             val softwareBitmap =
@@ -906,11 +1509,15 @@ internal object IconForegroundProcessor {
         val green = (pixel ushr 8) and 0xFF
         val blue = pixel and 0xFF
         val pixelChroma = chroma(red, green, blue)
-        return pixelChroma >= PANEL_MIN_CHROMA ||
-            (
-                pixelChroma <= PANEL_NEUTRAL_CHROMA &&
-                    luminance(red, green, blue) >= PANEL_NEUTRAL_LUMINANCE
-                )
+        return pixelChroma >= PANEL_MIN_CHROMA || isNeutralBright(pixel)
+    }
+
+    private fun isNeutralBright(pixel: Int): Boolean {
+        val red = (pixel ushr 16) and 0xFF
+        val green = (pixel ushr 8) and 0xFF
+        val blue = pixel and 0xFF
+        return chroma(red, green, blue) <= PANEL_NEUTRAL_CHROMA &&
+            luminance(red, green, blue) >= PANEL_NEUTRAL_LUMINANCE
     }
 
     private fun matchesSeed(
@@ -938,6 +1545,39 @@ internal object IconForegroundProcessor {
         val removePanel: Boolean,
         val lift: Boolean,
         val monochrome: Boolean,
+    )
+
+    private class PanelMask(
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int,
+        val visibleCount: Int,
+    ) {
+        val width: Int
+            get() = right - left + 1
+        val height: Int
+            get() = bottom - top + 1
+    }
+
+    private class FallbackComponent(
+        val id: Int,
+        val size: Int,
+        val seedPixel: Int,
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int,
+        val touchesBoundary: Boolean,
+    )
+
+    private class FallbackSlab(
+        val components: List<FallbackComponent>,
+        val size: Int,
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int,
     )
 
     private class Panel(
